@@ -1,1224 +1,1014 @@
 #!/usr/bin/env python3
-"""lockaudit - Package Lock File Security Auditor.
+"""lockaudit - Python Lockfile Security & Integrity Auditor.
 
-Static security analysis of lock files across multiple package ecosystems:
-npm (package-lock.json), yarn (yarn.lock), pnpm (pnpm-lock.yaml),
-Poetry (poetry.lock), Pipenv (Pipfile.lock), Cargo (Cargo.lock).
+Statically audits Python lockfiles for structural security issues:
+missing hashes, HTTP sources, dependency confusion risks, duplicate
+packages, suspicious URLs, and more.
 
-Checks for install scripts, non-standard registries, git/URL dependencies,
-weak integrity hashes, HTTP URLs, typosquatting candidates, and more.
+Unlike pip-audit/uv-secure (which query vulnerability databases),
+lockaudit checks the lockfile ITSELF for integrity and security problems —
+no network required.
 
-Zero dependencies. Python 3.9+ stdlib only.
+Supported lockfile formats:
+  - requirements.txt (with hashes/pinning)
+  - uv.lock
+  - poetry.lock
+  - Pipfile.lock
+  - pylock.toml (PEP 751)
+
+Usage:
+    python lockaudit.py                      # Auto-detect lockfiles
+    python lockaudit.py requirements.txt     # Scan specific file
+    python lockaudit.py --check              # CI mode (exit 1 if issues)
+    python lockaudit.py --json               # JSON output
+    python lockaudit.py --fix                # Show fix suggestions
+
+Requires: Python 3.9+, zero dependencies.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"
 
+SEVERITY_WEIGHT = {"critical": 15, "high": 10, "medium": 5, "low": 2, "info": 0}
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
-# ── Severity ────────────────────────────────────────────────────────────────
-
-class Severity(Enum):
-    ERROR = "error"
-    WARNING = "warning"
-    INFO = "info"
-
-    @property
-    def weight(self) -> int:
-        return {"error": 10, "warning": 5, "info": 1}[self.value]
-
-    def __lt__(self, other):
-        if not isinstance(other, Severity):
-            return NotImplemented
-        order = [Severity.INFO, Severity.WARNING, Severity.ERROR]
-        return order.index(self) < order.index(other)
-
-
-# ── Finding ─────────────────────────────────────────────────────────────────
 
 @dataclass
 class Finding:
     rule: str
-    severity: Severity
-    package: str
+    severity: str
     message: str
-    fix: str
+    path: str = ""
+    package: str = ""
+    fix: str = ""
     detail: str = ""
 
 
-# ── Rule Registry ───────────────────────────────────────────────────────────
-
 @dataclass
-class Rule:
-    id: str
-    name: str
-    severity: Severity
-    description: str
-
-RULES: dict[str, Rule] = {}
-
-def _rule(id: str, name: str, severity: Severity, description: str) -> str:
-    RULES[id] = Rule(id=id, name=name, severity=severity, description=description)
-    return id
-
-
-# ── Rules ───────────────────────────────────────────────────────────────────
-
-LK001 = _rule("LK001", "Install script detected", Severity.WARNING,
-    "Package has install scripts (preinstall/postinstall) that run arbitrary code on install")
-LK002 = _rule("LK002", "Non-standard registry", Severity.ERROR,
-    "Package resolved from a non-standard registry URL")
-LK003 = _rule("LK003", "Git dependency", Severity.WARNING,
-    "Package resolved from a git repository instead of a registry")
-LK004 = _rule("LK004", "URL/tarball dependency", Severity.WARNING,
-    "Package resolved from a direct URL/tarball instead of a registry")
-LK005 = _rule("LK005", "Weak integrity hash", Severity.WARNING,
-    "Package uses SHA-1 integrity hash instead of SHA-256/SHA-512")
-LK006 = _rule("LK006", "Missing integrity hash", Severity.ERROR,
-    "Package has no integrity hash — cannot verify package authenticity")
-LK007 = _rule("LK007", "HTTP resolved URL", Severity.ERROR,
-    "Package resolved via HTTP instead of HTTPS — vulnerable to MITM")
-LK008 = _rule("LK008", "Typosquatting candidate", Severity.WARNING,
-    "Package name is suspiciously similar to a popular package")
-LK009 = _rule("LK009", "Duplicate versions", Severity.INFO,
-    "Same package appears at multiple versions — potential version confusion")
-LK010 = _rule("LK010", "File protocol dependency", Severity.WARNING,
-    "Package resolved from local filesystem — non-reproducible and potentially dangerous")
-LK011 = _rule("LK011", "Known suspicious pattern", Severity.ERROR,
-    "Package name matches a known malicious naming pattern")
-LK012 = _rule("LK012", "Deprecated npm lockfile version", Severity.INFO,
-    "Lock file uses an older format version")
-LK013 = _rule("LK013", "Empty or trivial lock file", Severity.INFO,
-    "Lock file has very few or no dependencies")
-LK014 = _rule("LK014", "Scoped package from non-standard registry", Severity.ERROR,
-    "Scoped npm package (@scope/name) resolved from non-standard source")
-
-
-# ── Popular Packages (for typosquatting detection) ──────────────────────────
-
-# Top npm packages by downloads
-NPM_POPULAR = {
-    "lodash", "chalk", "react", "express", "axios", "moment", "debug",
-    "commander", "request", "bluebird", "async", "uuid", "underscore",
-    "webpack", "glob", "minimist", "yargs", "mkdirp", "semver", "colors",
-    "inquirer", "rimraf", "body-parser", "through2", "chokidar", "ws",
-    "readable-stream", "fs-extra", "graceful-fs", "core-js", "prop-types",
-    "tslib", "typescript", "rxjs", "zone.js", "next", "vue", "angular",
-    "jquery", "bootstrap", "tailwindcss", "postcss", "autoprefixer",
-    "eslint", "prettier", "babel", "esbuild", "vite", "rollup",
-    "mocha", "jest", "chai", "sinon", "supertest", "cypress",
-    "mongoose", "sequelize", "prisma", "typeorm", "knex",
-    "dotenv", "cors", "helmet", "jsonwebtoken", "bcrypt", "passport",
-    "socket.io", "redis", "pg", "mysql2", "mongodb",
-}
-
-# Top Python packages by downloads
-PY_POPULAR = {
-    "requests", "numpy", "pandas", "flask", "django", "boto3", "urllib3",
-    "setuptools", "pip", "wheel", "six", "pyyaml", "cryptography",
-    "certifi", "idna", "charset-normalizer", "packaging", "typing-extensions",
-    "pillow", "matplotlib", "scipy", "scikit-learn", "tensorflow",
-    "torch", "transformers", "fastapi", "uvicorn", "gunicorn", "celery",
-    "redis", "sqlalchemy", "psycopg2", "pymongo", "httpx", "aiohttp",
-    "click", "rich", "pydantic", "pytest", "black", "ruff", "mypy",
-    "poetry", "tox", "sphinx", "jinja2", "markupsafe", "itsdangerous",
-    "werkzeug", "starlette", "anyio", "httpcore",
-}
-
-# Top Rust crates
-RUST_POPULAR = {
-    "serde", "tokio", "rand", "clap", "reqwest", "hyper", "actix-web",
-    "log", "env_logger", "anyhow", "thiserror", "regex", "chrono",
-    "serde_json", "futures", "syn", "quote", "proc-macro2",
-}
-
-
-def _damerau_levenshtein(s1: str, s2: str) -> int:
-    """Damerau-Levenshtein distance."""
-    len1, len2 = len(s1), len(s2)
-    d = [[0] * (len2 + 1) for _ in range(len1 + 1)]
-    for i in range(len1 + 1):
-        d[i][0] = i
-    for j in range(len2 + 1):
-        d[0][j] = j
-    for i in range(1, len1 + 1):
-        for j in range(1, len2 + 1):
-            cost = 0 if s1[i-1] == s2[j-1] else 1
-            d[i][j] = min(d[i-1][j] + 1, d[i][j-1] + 1, d[i-1][j-1] + cost)
-            if i > 1 and j > 1 and s1[i-1] == s2[j-2] and s1[i-2] == s2[j-1]:
-                d[i][j] = min(d[i][j], d[i-2][j-2] + cost)
-    return d[len1][len2]
-
-
-def _normalize_pkg_name(name: str) -> str:
-    """Normalize package name for comparison (lowercase, hyphens/underscores/dots → -)."""
-    return re.sub(r'[-_.]+', '-', name.lower())
-
-
-# ── Known Suspicious Patterns ──────────────────────────────────────────────
-
-SUSPICIOUS_PATTERNS = [
-    # Known malicious npm package patterns
-    re.compile(r'^(evil|malicious|backdoor|hack|exploit|trojan|stealer|keylogger|rat)-', re.I),
-    re.compile(r'-(evil|malicious|backdoor|hack|exploit|trojan|stealer|keylogger|rat)$', re.I),
-    # Typosquat indicators
-    re.compile(r'^(node-|python-|py-)(colors|request|lodash|chalk|express)$', re.I),
-    # Known attack patterns from 2025 incidents
-    re.compile(r'^@[a-z]+-internal/', re.I),  # Internal scope spoofing
-]
-
-# Standard registries
-STANDARD_NPM_REGISTRIES = {
-    "registry.npmjs.org",
-    "registry.yarnpkg.com",
-    "registry.npmmirror.com",
-}
-
-STANDARD_PY_REGISTRIES = {
-    "pypi.org",
-    "files.pythonhosted.org",
-    "pypi.python.org",
-}
-
-STANDARD_RUST_REGISTRIES = {
-    "crates.io",
-    "static.crates.io",
-    "index.crates.io",
-}
-
-
-# ── Lock File Parsers ──────────────────────────────────────────────────────
-
-@dataclass
-class PackageInfo:
+class PackageEntry:
     name: str
     version: str
-    resolved: str = ""
-    integrity: str = ""
-    has_install_script: bool = False
-    source_type: str = "registry"  # registry, git, url, file
-    ecosystem: str = "npm"
+    hashes: list[str] = field(default_factory=list)
+    source_url: str = ""
+    index_url: str = ""
+    extras: list[str] = field(default_factory=list)
+    line: int = 0
 
 
-def parse_package_lock_json(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse npm package-lock.json (v2/v3 and v1)."""
-    content = json.loads(path.read_text(encoding="utf-8"))
-    packages: list[PackageInfo] = []
-    lockfile_version = content.get("lockfileVersion", 1)
-    format_info = f"npm package-lock.json v{lockfile_version}"
-
-    if lockfile_version >= 2:
-        # v2/v3 format: "packages" key with path-based keys
-        pkgs = content.get("packages", {})
-        for pkg_path, pkg_data in pkgs.items():
-            if not pkg_path or not isinstance(pkg_data, dict):
-                continue
-            # Extract package name from path (node_modules/name or node_modules/@scope/name)
-            parts = pkg_path.split("node_modules/")
-            name = parts[-1] if parts else pkg_path
-            if not name:
-                continue
-
-            resolved = pkg_data.get("resolved", "") or ""
-            integrity = pkg_data.get("integrity", "") or ""
-            has_scripts = pkg_data.get("hasInstallScript", False)
-
-            source_type = "registry"
-            if resolved.startswith("git+") or resolved.startswith("git://"):
-                source_type = "git"
-            elif resolved.startswith("file:"):
-                source_type = "file"
-            elif resolved.startswith("http") and not any(r in resolved for r in STANDARD_NPM_REGISTRIES):
-                source_type = "url"
-
-            packages.append(PackageInfo(
-                name=name,
-                version=pkg_data.get("version", ""),
-                resolved=resolved,
-                integrity=integrity,
-                has_install_script=has_scripts,
-                source_type=source_type,
-                ecosystem="npm",
-            ))
-    else:
-        # v1 format: "dependencies" key (nested)
-        def walk_deps(deps: dict, prefix: str = ""):
-            for name, data in deps.items():
-                if not isinstance(data, dict):
-                    continue
-                resolved = data.get("resolved", "") or ""
-                integrity = data.get("integrity", "") or ""
-
-                source_type = "registry"
-                if resolved.startswith("git+") or resolved.startswith("git://"):
-                    source_type = "git"
-                elif resolved.startswith("file:"):
-                    source_type = "file"
-
-                packages.append(PackageInfo(
-                    name=name,
-                    version=data.get("version", ""),
-                    resolved=resolved,
-                    integrity=integrity,
-                    has_install_script=False,  # v1 doesn't track this
-                    source_type=source_type,
-                    ecosystem="npm",
-                ))
-                # Recurse into nested dependencies
-                if "dependencies" in data:
-                    walk_deps(data["dependencies"], f"{prefix}{name}/")
-
-        walk_deps(content.get("dependencies", {}))
-
-    return packages, format_info
+@dataclass
+class LockfileInfo:
+    format: str  # requirements, uv, poetry, pipfile, pylock
+    path: str
+    packages: list[PackageEntry] = field(default_factory=list)
 
 
-def parse_yarn_lock(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse yarn.lock (v1 format — text-based)."""
-    content = path.read_text(encoding="utf-8")
-    packages: list[PackageInfo] = []
-    format_info = "yarn.lock"
+@dataclass
+class ScanResult:
+    findings: list[Finding] = field(default_factory=list)
+    score: int = 100
+    grade: str = "A+"
+    files_scanned: int = 0
+    packages_scanned: int = 0
+    lockfile_format: str = ""
 
-    # Check for yarn berry (v2+) which uses YAML
-    if content.strip().startswith("__metadata:"):
-        format_info = "yarn.lock (berry/v2+)"
-        # Simple extraction for berry format
-        current_name = ""
-        current_version = ""
-        current_resolved = ""
-        current_integrity = ""
-        for line in content.splitlines():
-            stripped = line.strip()
-            if stripped.endswith(":") and not stripped.startswith("#") and "@" in stripped:
-                # Package header like '"pkg@npm:^1.0.0":'
-                if current_name:
-                    packages.append(PackageInfo(
-                        name=current_name, version=current_version,
-                        resolved=current_resolved, integrity=current_integrity,
-                        ecosystem="npm",
-                    ))
-                m = re.match(r'"?(@?[^@"]+)@', stripped)
-                current_name = m.group(1) if m else stripped.rstrip(":")
-                current_version = ""
-                current_resolved = ""
-                current_integrity = ""
-            elif stripped.startswith("version:"):
-                current_version = stripped.split(":", 1)[1].strip().strip('"')
-            elif stripped.startswith("resolution:"):
-                current_resolved = stripped.split(":", 1)[1].strip().strip('"')
-            elif stripped.startswith("checksum:"):
-                current_integrity = stripped.split(":", 1)[1].strip().strip('"')
 
-        if current_name:
-            packages.append(PackageInfo(
-                name=current_name, version=current_version,
-                resolved=current_resolved, integrity=current_integrity,
-                ecosystem="npm",
-            ))
-        return packages, format_info
+# ── Lockfile Parsers ─────────────────────────────────────────────────────────
 
-    # Yarn v1 format
-    current_names: list[str] = []
-    current_version = ""
-    current_resolved = ""
-    current_integrity = ""
 
-    for line in content.splitlines():
+def _safe_read(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except (PermissionError, OSError):
+        return ""
+
+
+def _normalize_name(name: str) -> str:
+    """PEP 503 normalize package name."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_requirements_txt(content: str, path: str) -> LockfileInfo:
+    """Parse requirements.txt format."""
+    packages: list[PackageEntry] = []
+    for i, line in enumerate(content.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("-"):
+            continue
+
+        # Handle line continuations
+        if line.startswith("--"):
+            continue
+
+        # Parse: package==version [--hash=algo:digest ...]
+        match = re.match(
+            r"([a-zA-Z0-9][a-zA-Z0-9._-]*)"
+            r"(?:\[([^\]]+)\])?"       # extras
+            r"\s*==\s*([^\s;#\\]+)",   # version
+            line,
+        )
+        if not match:
+            # Unpinned dependency
+            name_match = re.match(r"([a-zA-Z0-9][a-zA-Z0-9._-]*)", line)
+            if name_match and not line.startswith(("http", "git+")):
+                pkg = PackageEntry(
+                    name=_normalize_name(name_match.group(1)),
+                    version="",
+                    line=i,
+                )
+                packages.append(pkg)
+            continue
+
+        name = _normalize_name(match.group(1))
+        extras = match.group(2).split(",") if match.group(2) else []
+        version = match.group(3)
+
+        hashes: list[str] = []
+        for h in re.finditer(r"--hash=(\S+)", line):
+            hashes.append(h.group(1))
+
+        pkg = PackageEntry(
+            name=name, version=version, hashes=hashes,
+            extras=[e.strip() for e in extras], line=i,
+        )
+
+        # Check for source URL
+        url_match = re.search(r"@\s*(https?://\S+)", line)
+        if url_match:
+            pkg.source_url = url_match.group(1)
+
+        packages.append(pkg)
+
+    return LockfileInfo(format="requirements", path=path, packages=packages)
+
+
+def parse_uv_lock(content: str, path: str) -> LockfileInfo:
+    """Parse uv.lock format (TOML-like, simplified)."""
+    packages: list[PackageEntry] = []
+    current_pkg: Optional[dict] = None
+    current_hashes: list[str] = []
+    in_wheels = False
+
+    for i, line in enumerate(content.splitlines(), 1):
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
 
-        # Package header (no indentation)
-        if not line.startswith(" ") and not line.startswith("\t"):
+        if stripped == "[[package]]":
             # Save previous package
-            if current_names:
-                for n in current_names:
-                    packages.append(PackageInfo(
-                        name=n, version=current_version,
-                        resolved=current_resolved, integrity=current_integrity,
-                        ecosystem="npm",
-                    ))
-
-            # Parse header: "pkg@^1.0.0, pkg@~1.0.0:"
-            header = stripped.rstrip(":")
-            current_names = []
-            for part in header.split(","):
-                part = part.strip().strip('"')
-                m = re.match(r'(@?[^@]+)@', part)
-                if m:
-                    name = m.group(1)
-                    if name not in current_names:
-                        current_names.append(name)
-
-            current_version = ""
-            current_resolved = ""
-            current_integrity = ""
+            if current_pkg:
+                packages.append(PackageEntry(
+                    name=_normalize_name(current_pkg.get("name", "")),
+                    version=current_pkg.get("version", ""),
+                    hashes=current_hashes,
+                    source_url=current_pkg.get("source", ""),
+                    line=i,
+                ))
+            current_pkg = {}
+            current_hashes = []
+            in_wheels = False
             continue
 
-        # Indented properties
-        if stripped.startswith("version "):
-            current_version = stripped.split('"')[1] if '"' in stripped else stripped.split()[-1]
-        elif stripped.startswith("resolved "):
-            current_resolved = stripped.split('"')[1] if '"' in stripped else stripped.split()[-1]
-        elif stripped.startswith("integrity "):
-            current_integrity = stripped.split()[-1] if stripped.split() else ""
+        if stripped.startswith("[[package.wheels]]") or stripped == "[[package.wheels]]":
+            in_wheels = True
+            continue
 
-    # Save last package
-    if current_names:
-        for n in current_names:
-            packages.append(PackageInfo(
-                name=n, version=current_version,
-                resolved=current_resolved, integrity=current_integrity,
-                ecosystem="npm",
-            ))
+        if current_pkg is not None:
+            # Parse key = value
+            kv = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
+            if kv:
+                key, val = kv.group(1), kv.group(2)
+                if key == "name" and not in_wheels:
+                    current_pkg["name"] = val
+                elif key == "version" and not in_wheels:
+                    current_pkg["version"] = val
+                elif key == "url":
+                    current_pkg["source"] = val
+                elif key == "hash":
+                    current_hashes.append(val)
 
-    return packages, format_info
+            # Also check for source.url patterns
+            source_match = re.match(r'url\s*=\s*"([^"]*)"', stripped)
+            if source_match and "source" not in current_pkg:
+                current_pkg["source"] = source_match.group(1)
+
+    # Last package
+    if current_pkg:
+        packages.append(PackageEntry(
+            name=_normalize_name(current_pkg.get("name", "")),
+            version=current_pkg.get("version", ""),
+            hashes=current_hashes,
+            source_url=current_pkg.get("source", ""),
+        ))
+
+    return LockfileInfo(format="uv", path=path, packages=packages)
 
 
-def parse_poetry_lock(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse poetry.lock (TOML-like format)."""
-    content = path.read_text(encoding="utf-8")
-    packages: list[PackageInfo] = []
-    format_info = "poetry.lock"
-
-    # Simple TOML parser for poetry.lock structure
-    current_pkg: dict[str, str] = {}
-    in_package = False
+def parse_poetry_lock(content: str, path: str) -> LockfileInfo:
+    """Parse poetry.lock format."""
+    packages: list[PackageEntry] = []
+    current_pkg: Optional[dict] = None
+    current_hashes: list[str] = []
+    in_files = False
     in_source = False
-    current_source: dict[str, str] = {}
 
-    for line in content.splitlines():
+    for i, line in enumerate(content.splitlines(), 1):
         stripped = line.strip()
 
         if stripped == "[[package]]":
             if current_pkg:
-                source_type = "registry"
-                source_url = current_pkg.get("source_url", "")
-                if current_pkg.get("source_type") == "git":
-                    source_type = "git"
-                elif current_pkg.get("source_type") == "file":
-                    source_type = "file"
-                elif current_pkg.get("source_type") == "url":
-                    source_type = "url"
-
-                packages.append(PackageInfo(
-                    name=current_pkg.get("name", ""),
+                packages.append(PackageEntry(
+                    name=_normalize_name(current_pkg.get("name", "")),
                     version=current_pkg.get("version", ""),
-                    resolved=source_url,
-                    ecosystem="python",
-                    source_type=source_type,
+                    hashes=current_hashes,
+                    source_url=current_pkg.get("source_url", ""),
+                    index_url=current_pkg.get("index_url", ""),
                 ))
             current_pkg = {}
-            in_package = True
+            current_hashes = []
+            in_files = False
             in_source = False
             continue
 
-        if stripped.startswith("[package.source]"):
+        if stripped.startswith("[package.source]") or stripped == "[package.source]":
             in_source = True
+            in_files = False
             continue
 
-        if stripped.startswith("[") and not stripped.startswith("[package"):
-            in_package = False
+        if "[metadata.files]" in stripped or stripped.startswith("files = ["):
+            in_files = True
             in_source = False
             continue
 
-        if in_source:
-            m = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
-            if m:
-                key, val = m.group(1), m.group(2)
-                current_pkg[f"source_{key}"] = val
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            in_files = False
+            in_source = False
 
-        elif in_package:
-            m = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
-            if m:
-                current_pkg[m.group(1)] = m.group(2)
+        if current_pkg is not None:
+            kv = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
+            if kv:
+                key, val = kv.group(1), kv.group(2)
+                if not in_files and not in_source:
+                    if key == "name":
+                        current_pkg["name"] = val
+                    elif key == "version":
+                        current_pkg["version"] = val
+                if in_source:
+                    if key == "url":
+                        current_pkg["index_url"] = val
+                    elif key == "reference":
+                        current_pkg["source_url"] = val
 
-    # Save last package
+            # Hash extraction from files entries
+            hash_match = re.search(r'hash\s*=\s*"([^"]+)"', stripped)
+            if hash_match:
+                current_hashes.append(hash_match.group(1))
+            # Also {file = "...", hash = "..."}
+            hash_match2 = re.search(r'hash\s*=\s*"(sha\d+:[a-f0-9]+)"', stripped)
+            if hash_match2 and hash_match2.group(1) not in current_hashes:
+                current_hashes.append(hash_match2.group(1))
+
     if current_pkg:
-        source_type = "registry"
-        if current_pkg.get("source_type") == "git":
-            source_type = "git"
-        elif current_pkg.get("source_type") in ("file", "directory"):
-            source_type = "file"
-        elif current_pkg.get("source_type") == "url":
-            source_type = "url"
-
-        packages.append(PackageInfo(
-            name=current_pkg.get("name", ""),
+        packages.append(PackageEntry(
+            name=_normalize_name(current_pkg.get("name", "")),
             version=current_pkg.get("version", ""),
-            resolved=current_pkg.get("source_url", ""),
-            ecosystem="python",
-            source_type=source_type,
+            hashes=current_hashes,
+            source_url=current_pkg.get("source_url", ""),
+            index_url=current_pkg.get("index_url", ""),
         ))
 
-    return packages, format_info
+    return LockfileInfo(format="poetry", path=path, packages=packages)
 
 
-def parse_pipfile_lock(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse Pipfile.lock (JSON format)."""
-    content = json.loads(path.read_text(encoding="utf-8"))
-    packages: list[PackageInfo] = []
-    format_info = "Pipfile.lock"
+def parse_pipfile_lock(content: str, path: str) -> LockfileInfo:
+    """Parse Pipfile.lock (JSON)."""
+    packages: list[PackageEntry] = []
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        return LockfileInfo(format="pipfile", path=path)
 
     for section in ("default", "develop"):
-        deps = content.get(section, {})
-        if not isinstance(deps, dict):
-            continue
-        for name, data in deps.items():
-            if not isinstance(data, dict):
+        pkgs = data.get(section, {})
+        for name, info in pkgs.items():
+            if not isinstance(info, dict):
                 continue
+            version = info.get("version", "").lstrip("=")
+            hashes = info.get("hashes", [])
+            index = info.get("index", "")
 
-            version = data.get("version", "").lstrip("=")
-            hashes = data.get("hashes", [])
-            index = data.get("index", "")
-            markers = data.get("markers", "")
-
-            source_type = "registry"
-            resolved = ""
-            if data.get("git"):
-                source_type = "git"
-                resolved = data.get("git", "")
-            elif data.get("file"):
-                source_type = "file"
-                resolved = data.get("file", "")
-            elif data.get("path"):
-                source_type = "file"
-                resolved = data.get("path", "")
-
-            integrity = ""
-            if hashes:
-                integrity = hashes[0] if isinstance(hashes[0], str) else ""
-
-            packages.append(PackageInfo(
-                name=name,
+            packages.append(PackageEntry(
+                name=_normalize_name(name),
                 version=version,
-                resolved=resolved,
-                integrity=integrity,
-                ecosystem="python",
-                source_type=source_type,
+                hashes=hashes,
+                index_url=index,
             ))
 
-    return packages, format_info
+    return LockfileInfo(format="pipfile", path=path, packages=packages)
 
 
-def parse_cargo_lock(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse Cargo.lock (TOML-like format)."""
-    content = path.read_text(encoding="utf-8")
-    packages: list[PackageInfo] = []
-    format_info = "Cargo.lock"
+def parse_pylock_toml(content: str, path: str) -> LockfileInfo:
+    """Parse pylock.toml (PEP 751) — simplified TOML parsing."""
+    packages: list[PackageEntry] = []
+    current_pkg: Optional[dict] = None
+    current_hashes: list[str] = []
 
-    current_pkg: dict[str, str] = {}
-
-    for line in content.splitlines():
+    for i, line in enumerate(content.splitlines(), 1):
         stripped = line.strip()
 
-        if stripped == "[[package]]":
-            if current_pkg and current_pkg.get("name"):
-                source = current_pkg.get("source", "")
-                source_type = "registry"
-                if source.startswith("git+"):
-                    source_type = "git"
-                elif source.startswith("path+") or source.startswith("file"):
-                    source_type = "file"
-
-                packages.append(PackageInfo(
-                    name=current_pkg.get("name", ""),
+        if stripped == "[[packages]]":
+            if current_pkg:
+                packages.append(PackageEntry(
+                    name=_normalize_name(current_pkg.get("name", "")),
                     version=current_pkg.get("version", ""),
-                    resolved=source,
-                    integrity=current_pkg.get("checksum", ""),
-                    ecosystem="rust",
-                    source_type=source_type,
+                    hashes=current_hashes,
+                    source_url=current_pkg.get("url", ""),
                 ))
             current_pkg = {}
+            current_hashes = []
             continue
 
-        m = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
-        if m:
-            current_pkg[m.group(1)] = m.group(2)
+        if current_pkg is not None:
+            kv = re.match(r'(\w+)\s*=\s*"([^"]*)"', stripped)
+            if kv:
+                key, val = kv.group(1), kv.group(2)
+                if key in ("name", "version", "url"):
+                    current_pkg[key] = val
 
-    # Save last package
-    if current_pkg and current_pkg.get("name"):
-        source = current_pkg.get("source", "")
-        source_type = "registry"
-        if source.startswith("git+"):
-            source_type = "git"
-        elif source.startswith("path+") or source.startswith("file"):
-            source_type = "file"
+            # Hashes in [[packages.hashes]]
+            hash_match = re.match(r'(sha\d+)\s*=\s*"([a-f0-9]+)"', stripped)
+            if hash_match:
+                current_hashes.append(f"{hash_match.group(1)}:{hash_match.group(2)}")
 
-        packages.append(PackageInfo(
-            name=current_pkg.get("name", ""),
+    if current_pkg:
+        packages.append(PackageEntry(
+            name=_normalize_name(current_pkg.get("name", "")),
             version=current_pkg.get("version", ""),
-            resolved=source,
-            integrity=current_pkg.get("checksum", ""),
-            ecosystem="rust",
-            source_type=source_type,
+            hashes=current_hashes,
+            source_url=current_pkg.get("url", ""),
         ))
 
-    return packages, format_info
+    return LockfileInfo(format="pylock", path=path, packages=packages)
 
 
-def parse_go_sum(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse go.sum."""
-    content = path.read_text(encoding="utf-8")
-    packages: list[PackageInfo] = []
-    format_info = "go.sum"
-    seen = set()
+def detect_and_parse(filepath: Path) -> Optional[LockfileInfo]:
+    """Auto-detect lockfile format and parse."""
+    content = _safe_read(filepath)
+    if not content:
+        return None
 
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) >= 3:
-            name = parts[0]
-            version = parts[1].rstrip("/go.mod")
-            integrity = parts[2]
+    name = filepath.name.lower()
 
-            key = f"{name}@{version}"
-            if key in seen:
-                continue
-            seen.add(key)
-
-            packages.append(PackageInfo(
-                name=name,
-                version=version,
-                integrity=integrity,
-                ecosystem="go",
-            ))
-
-    return packages, format_info
-
-
-# ── Lock File Detection ─────────────────────────────────────────────────────
-
-PARSERS = {
-    "package-lock.json": parse_package_lock_json,
-    "yarn.lock": parse_yarn_lock,
-    "poetry.lock": parse_poetry_lock,
-    "Pipfile.lock": parse_pipfile_lock,
-    "Cargo.lock": parse_cargo_lock,
-    "go.sum": parse_go_sum,
-}
-
-
-def detect_lockfiles(project: Path) -> list[Path]:
-    """Find lock files in a project directory."""
-    found = []
-    for name in PARSERS:
-        p = project / name
-        if p.is_file():
-            found.append(p)
-    return found
-
-
-def parse_lockfile(path: Path) -> tuple[list[PackageInfo], str]:
-    """Parse a lock file based on its name."""
-    name = path.name
-    parser = PARSERS.get(name)
-    if not parser:
-        raise ValueError(f"Unsupported lock file: {name}")
-    return parser(path)
-
-
-# ── Security Checks ────────────────────────────────────────────────────────
-
-def check_install_scripts(packages: list[PackageInfo]) -> list[Finding]:
-    """LK001: Flag packages with install scripts."""
-    findings = []
-    for pkg in packages:
-        if pkg.has_install_script:
-            findings.append(Finding(
-                rule=LK001,
-                severity=RULES[LK001].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message=f"Package has install scripts (hasInstallScript: true)",
-                fix="Review the package's install scripts. Consider using --ignore-scripts during install or switching to an alternative.",
-                detail=f"Install scripts run arbitrary code during npm install",
-            ))
-    return findings
-
-
-def check_registries(packages: list[PackageInfo]) -> list[Finding]:
-    """LK002, LK014: Flag packages from non-standard registries."""
-    findings = []
-    for pkg in packages:
-        if not pkg.resolved or pkg.source_type != "registry":
-            continue
-
-        resolved = pkg.resolved.lower()
-
-        # Determine standard registries for this ecosystem
-        if pkg.ecosystem == "npm":
-            standard = STANDARD_NPM_REGISTRIES
-        elif pkg.ecosystem == "python":
-            standard = STANDARD_PY_REGISTRIES
-        elif pkg.ecosystem == "rust":
-            standard = STANDARD_RUST_REGISTRIES
+    if name == "pipfile.lock":
+        return parse_pipfile_lock(content, str(filepath))
+    elif name == "poetry.lock":
+        return parse_poetry_lock(content, str(filepath))
+    elif name == "uv.lock":
+        return parse_uv_lock(content, str(filepath))
+    elif name.startswith("pylock") and name.endswith(".toml"):
+        return parse_pylock_toml(content, str(filepath))
+    elif name in ("requirements.txt", "requirements-lock.txt",
+                   "requirements.lock", "constraints.txt"):
+        return parse_requirements_txt(content, str(filepath))
+    elif name.endswith(".txt") and "requirements" in name.lower():
+        return parse_requirements_txt(content, str(filepath))
+    else:
+        # Try to auto-detect
+        if content.strip().startswith("{"):
+            return parse_pipfile_lock(content, str(filepath))
+        elif "[[package]]" in content:
+            if "[[package.wheels]]" in content or 'resolution-markers' in content:
+                return parse_uv_lock(content, str(filepath))
+            else:
+                return parse_poetry_lock(content, str(filepath))
+        elif "[[packages]]" in content:
+            return parse_pylock_toml(content, str(filepath))
         else:
-            continue
-
-        is_standard = any(r in resolved for r in standard)
-        if not is_standard and resolved.startswith("http"):
-            rule = LK014 if pkg.name.startswith("@") else LK002
-            findings.append(Finding(
-                rule=rule,
-                severity=RULES[rule].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message=f"Resolved from non-standard registry",
-                fix="Verify this registry is trusted. Use the official registry unless there's a specific reason.",
-                detail=f"URL: {pkg.resolved}",
-            ))
-    return findings
+            return parse_requirements_txt(content, str(filepath))
 
 
-def check_git_deps(packages: list[PackageInfo]) -> list[Finding]:
-    """LK003: Flag git dependencies."""
-    findings = []
-    for pkg in packages:
-        if pkg.source_type == "git":
-            findings.append(Finding(
-                rule=LK003,
-                severity=RULES[LK003].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message=f"Resolved from git repository",
-                fix="Pin to a specific commit hash. Consider publishing to the official registry instead.",
-                detail=f"Source: {pkg.resolved}" if pkg.resolved else "",
-            ))
-    return findings
+# ── Rules ────────────────────────────────────────────────────────────────────
 
 
-def check_url_deps(packages: list[PackageInfo]) -> list[Finding]:
-    """LK004: Flag URL/tarball dependencies."""
-    findings = []
-    for pkg in packages:
-        if pkg.source_type == "url":
-            findings.append(Finding(
-                rule=LK004,
-                severity=RULES[LK004].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message=f"Resolved from direct URL/tarball",
-                fix="Publish to the official registry for reproducible and verifiable installs.",
-                detail=f"URL: {pkg.resolved}" if pkg.resolved else "",
-            ))
-    return findings
-
-
-def check_integrity(packages: list[PackageInfo]) -> list[Finding]:
-    """LK005, LK006: Check integrity hashes."""
-    findings = []
-    for pkg in packages:
-        # Skip packages where integrity isn't expected (file deps, git deps, go.sum)
-        if pkg.source_type in ("git", "file"):
-            continue
-        # go.sum always has hashes in h1: format — those are fine
-        if pkg.ecosystem == "go":
-            continue
-        # Cargo.lock may not have checksums for path deps
-        if pkg.ecosystem == "rust" and not pkg.resolved:
-            continue
-
-        if not pkg.integrity:
-            # npm packages should have integrity
-            if pkg.ecosystem == "npm" and pkg.resolved:
-                findings.append(Finding(
-                    rule=LK006,
-                    severity=RULES[LK006].severity,
-                    package=f"{pkg.name}@{pkg.version}",
-                    message="No integrity hash — package authenticity cannot be verified",
-                    fix="Regenerate lock file with a modern package manager version that includes integrity hashes.",
-                ))
-        elif pkg.integrity.startswith("sha1-"):
-            findings.append(Finding(
-                rule=LK005,
-                severity=RULES[LK005].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message="Uses SHA-1 integrity hash (weak)",
-                fix="Regenerate lock file to get SHA-512 hashes. Run: npm install --package-lock-only",
-                detail=f"Hash: {pkg.integrity[:30]}...",
-            ))
-    return findings
-
-
-def check_http_urls(packages: list[PackageInfo]) -> list[Finding]:
-    """LK007: Flag HTTP resolved URLs."""
-    findings = []
-    for pkg in packages:
-        if pkg.resolved and pkg.resolved.startswith("http://"):
-            findings.append(Finding(
-                rule=LK007,
-                severity=RULES[LK007].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message="Resolved via HTTP (not HTTPS) — vulnerable to man-in-the-middle attacks",
-                fix="Configure your registry to use HTTPS. Run: npm config set registry https://registry.npmjs.org/",
-                detail=f"URL: {pkg.resolved}",
-            ))
-    return findings
-
-
-def check_typosquatting(packages: list[PackageInfo]) -> list[Finding]:
-    """LK008: Detect potential typosquatting."""
-    findings = []
-
-    # Choose the right popular set based on ecosystem
-    popular_by_eco = {
-        "npm": NPM_POPULAR,
-        "python": PY_POPULAR,
-        "rust": RUST_POPULAR,
-    }
-
-    for pkg in packages:
-        popular = popular_by_eco.get(pkg.ecosystem, set())
-        if not popular:
-            continue
-
-        normalized = _normalize_pkg_name(pkg.name)
-        # Skip if it IS a popular package
-        if normalized in {_normalize_pkg_name(p) for p in popular}:
-            continue
-
-        # Skip scoped packages for typosquat check
-        if pkg.name.startswith("@"):
-            continue
-
-        for pop in popular:
-            pop_normalized = _normalize_pkg_name(pop)
-            if normalized == pop_normalized:
-                continue
-            dist = _damerau_levenshtein(normalized, pop_normalized)
-            if dist == 1 and len(normalized) >= 4:
-                findings.append(Finding(
-                    rule=LK008,
-                    severity=RULES[LK008].severity,
-                    package=f"{pkg.name}@{pkg.version}",
-                    message=f"Name similar to popular package '{pop}' (distance: {dist})",
-                    fix=f"Verify this is the intended package and not a typosquat of '{pop}'.",
-                    detail=f"Damerau-Levenshtein distance: {dist}",
-                ))
-                break  # Only flag once per package
-
-    return findings
-
-
-def check_duplicate_versions(packages: list[PackageInfo]) -> list[Finding]:
-    """LK009: Flag packages with multiple versions."""
-    findings = []
-    versions: dict[str, set[str]] = {}
-    for pkg in packages:
-        versions.setdefault(pkg.name, set()).add(pkg.version)
-
-    for name, vers in versions.items():
-        if len(vers) > 1:
-            findings.append(Finding(
-                rule=LK009,
-                severity=RULES[LK009].severity,
-                package=name,
-                message=f"Found at {len(vers)} different versions",
-                fix="Consider deduplicating. Run: npm dedupe (npm) or check dependency constraints.",
-                detail=f"Versions: {', '.join(sorted(vers))}",
-            ))
-
-    return findings
-
-
-def check_file_deps(packages: list[PackageInfo]) -> list[Finding]:
-    """LK010: Flag file:// protocol dependencies."""
-    findings = []
-    for pkg in packages:
-        if pkg.source_type == "file":
-            findings.append(Finding(
-                rule=LK010,
-                severity=RULES[LK010].severity,
-                package=f"{pkg.name}@{pkg.version}",
-                message="Resolved from local filesystem",
-                fix="Publish to a registry for reproducible builds, or use a workspace/monorepo setup.",
-                detail=f"Path: {pkg.resolved}" if pkg.resolved else "",
-            ))
-    return findings
-
-
-def check_suspicious_names(packages: list[PackageInfo]) -> list[Finding]:
-    """LK011: Flag packages matching known malicious patterns."""
-    findings = []
-    for pkg in packages:
-        for pattern in SUSPICIOUS_PATTERNS:
-            if pattern.search(pkg.name):
-                findings.append(Finding(
-                    rule=LK011,
-                    severity=RULES[LK011].severity,
-                    package=f"{pkg.name}@{pkg.version}",
-                    message="Package name matches known suspicious pattern",
-                    fix="Remove this package immediately and audit your project for compromise.",
-                    detail=f"Pattern: {pattern.pattern}",
-                ))
-                break
-    return findings
-
-
-def check_lockfile_version(packages: list[PackageInfo], format_info: str) -> list[Finding]:
-    """LK012: Check lock file format version."""
-    findings = []
-    if "v1" in format_info and "npm" in format_info:
-        findings.append(Finding(
-            rule=LK012,
-            severity=RULES[LK012].severity,
-            package="(lockfile)",
-            message="npm lock file version 1 — missing hasInstallScript and other security metadata",
-            fix="Upgrade to npm 7+ to get lockfileVersion 2/3 with better security metadata.",
-        ))
-    return findings
-
-
-def check_trivial(packages: list[PackageInfo]) -> list[Finding]:
-    """LK013: Check for empty/trivial lock file."""
-    findings = []
-    if len(packages) == 0:
-        findings.append(Finding(
-            rule=LK013,
-            severity=RULES[LK013].severity,
-            package="(lockfile)",
-            message="Lock file contains no packages",
-            fix="This may indicate the lock file is stale or corrupted. Regenerate it.",
-        ))
-    return findings
-
-
-# ── Scanner ─────────────────────────────────────────────────────────────────
-
-ALL_CHECKS = [
-    check_install_scripts,
-    check_registries,
-    check_git_deps,
-    check_url_deps,
-    check_integrity,
-    check_http_urls,
-    check_typosquatting,
-    check_duplicate_versions,
-    check_file_deps,
-    check_suspicious_names,
-]
-
-
-def scan_lockfile(packages: list[PackageInfo], format_info: str,
-                  ignore_rules: set[str] = None,
-                  severity_filter: Optional[Severity] = None) -> list[Finding]:
-    """Run all security checks on parsed lock file data."""
-    ignore_rules = ignore_rules or set()
+def check_la01_missing_hashes(info: LockfileInfo) -> list[Finding]:
+    """LA01: Check for packages without hash verification."""
     findings: list[Finding] = []
 
-    for checker in ALL_CHECKS:
-        try:
-            results = checker(packages)
-            for f in results:
-                if f.rule in ignore_rules:
-                    continue
-                if severity_filter and f.severity < severity_filter:
-                    continue
-                findings.append(f)
-        except Exception:
-            pass
+    pkgs_with_hashes = sum(1 for p in info.packages if p.hashes)
+    pkgs_without = [p for p in info.packages if not p.hashes and p.version]
 
-    # Also run format-specific checks
-    for checker in [check_lockfile_version, ]:
-        try:
-            for f in checker(packages, format_info):
-                if f.rule not in ignore_rules:
-                    if not severity_filter or not (f.severity < severity_filter):
-                        findings.append(f)
-        except Exception:
-            pass
+    if info.format == "requirements":
+        # requirements.txt: hashes are opt-in, so flag if SOME have hashes but not all
+        if pkgs_with_hashes > 0 and pkgs_without:
+            for pkg in pkgs_without[:10]:  # Cap findings
+                findings.append(Finding(
+                    rule="LA01", severity="high",
+                    message=f"Package missing hash: {pkg.name}=={pkg.version}",
+                    path=info.path, package=pkg.name,
+                    fix=f"Add --hash for {pkg.name} (use: pip hash <wheel-file>)",
+                ))
+        elif pkgs_with_hashes == 0 and len(info.packages) > 0:
+            findings.append(Finding(
+                rule="LA01", severity="medium",
+                message=f"No hashes in lockfile ({len(info.packages)} packages)",
+                path=info.path,
+                fix="Add hashes with: pip install --require-hashes or use a tool that generates them",
+            ))
+    else:
+        # Structured lockfiles should always have hashes
+        if pkgs_without and info.format in ("pipfile", "pylock"):
+            for pkg in pkgs_without[:10]:
+                findings.append(Finding(
+                    rule="LA01", severity="high",
+                    message=f"Package missing hash: {pkg.name}=={pkg.version}",
+                    path=info.path, package=pkg.name,
+                    fix=f"Regenerate lockfile to include hashes for {pkg.name}",
+                ))
 
-    for f in check_trivial(packages):
-        if f.rule not in ignore_rules:
-            if not severity_filter or not (f.severity < severity_filter):
-                findings.append(f)
-
-    findings.sort(key=lambda f: (-f.severity.weight, f.package, f.rule))
     return findings
 
 
-# ── Grading ─────────────────────────────────────────────────────────────────
+def check_la02_mixed_hash_algorithms(info: LockfileInfo) -> list[Finding]:
+    """LA02: Check for mixed hash algorithms."""
+    findings: list[Finding] = []
 
-def grade_findings(findings: list[Finding]) -> tuple[str, int]:
-    if not findings:
-        return "A+", 100
-    penalty = sum(f.severity.weight for f in findings)
-    score = max(0, 100 - penalty)
-    if score >= 97:
-        return "A+", score
-    elif score >= 90:
-        return "A", score
-    elif score >= 80:
-        return "B", score
-    elif score >= 70:
-        return "C", score
-    elif score >= 60:
-        return "D", score
-    return "F", score
+    all_algos: set[str] = set()
+    for pkg in info.packages:
+        for h in pkg.hashes:
+            if ":" in h:
+                algo = h.split(":")[0]
+                all_algos.add(algo)
+
+    if len(all_algos) > 1:
+        findings.append(Finding(
+            rule="LA02", severity="medium",
+            message=f"Mixed hash algorithms: {', '.join(sorted(all_algos))}",
+            path=info.path,
+            fix="Use a consistent hash algorithm (sha256 recommended)",
+        ))
+
+    # Flag weak algorithms
+    weak_algos = all_algos & {"md5", "sha1"}
+    if weak_algos:
+        findings.append(Finding(
+            rule="LA02", severity="high",
+            message=f"Weak hash algorithm(s): {', '.join(sorted(weak_algos))}",
+            path=info.path,
+            fix="Use sha256 instead of weak hash algorithms",
+        ))
+
+    return findings
 
 
-def summarize(findings: list[Finding]) -> dict[str, int]:
-    counts = {"error": 0, "warning": 0, "info": 0}
-    for f in findings:
-        counts[f.severity.value] += 1
-    return counts
+def check_la03_http_sources(info: LockfileInfo) -> list[Finding]:
+    """LA03: Check for HTTP (non-HTTPS) package sources."""
+    findings: list[Finding] = []
+
+    for pkg in info.packages:
+        for url in (pkg.source_url, pkg.index_url):
+            if url and url.startswith("http://"):
+                findings.append(Finding(
+                    rule="LA03", severity="critical",
+                    message=f"HTTP (non-HTTPS) source for {pkg.name}: {url[:60]}",
+                    path=info.path, package=pkg.name,
+                    fix="Use HTTPS for all package sources",
+                ))
+                break
+
+    return findings
 
 
-# ── Output: Text ────────────────────────────────────────────────────────────
+def check_la04_unpinned_versions(info: LockfileInfo) -> list[Finding]:
+    """LA04: Check for unpinned or loosely pinned packages."""
+    findings: list[Finding] = []
 
-COLORS = {
-    "red": "\033[91m", "yellow": "\033[93m", "blue": "\033[94m",
-    "green": "\033[92m", "gray": "\033[90m", "bold": "\033[1m",
-    "reset": "\033[0m",
+    if info.format != "requirements":
+        return findings  # Structured lockfiles are always pinned
+
+    for pkg in info.packages:
+        if not pkg.version:
+            findings.append(Finding(
+                rule="LA04", severity="high",
+                message=f"Unpinned package: {pkg.name}",
+                path=info.path, package=pkg.name,
+                fix=f"Pin {pkg.name} to a specific version: {pkg.name}==X.Y.Z",
+            ))
+
+    return findings
+
+
+def check_la05_duplicate_packages(info: LockfileInfo) -> list[Finding]:
+    """LA05: Check for duplicate package entries."""
+    findings: list[Finding] = []
+
+    seen: dict[str, list[str]] = {}
+    for pkg in info.packages:
+        norm = _normalize_name(pkg.name)
+        seen.setdefault(norm, []).append(pkg.version)
+
+    for name, versions in seen.items():
+        if len(versions) > 1:
+            unique_versions = list(set(v for v in versions if v))
+            if len(unique_versions) > 1:
+                findings.append(Finding(
+                    rule="LA05", severity="high",
+                    message=f"Duplicate package with different versions: {name} ({', '.join(unique_versions)})",
+                    path=info.path, package=name,
+                    fix="Resolve version conflict and regenerate lockfile",
+                ))
+            elif len(unique_versions) == 1 and len(versions) > 1:
+                findings.append(Finding(
+                    rule="LA05", severity="low",
+                    message=f"Duplicate entry for {name}=={unique_versions[0]}",
+                    path=info.path, package=name,
+                    fix="Remove duplicate entry",
+                ))
+
+    return findings
+
+
+def check_la06_suspicious_sources(info: LockfileInfo) -> list[Finding]:
+    """LA06: Check for suspicious package source URLs."""
+    findings: list[Finding] = []
+
+    trusted_hosts = {
+        "pypi.org", "files.pythonhosted.org", "pypi.python.org",
+        "registry.npmjs.org",
+    }
+    suspicious_patterns = [
+        (r"githubusercontent\.com/.*\.whl", "GitHub raw wheel download"),
+        (r"\.s3\.amazonaws\.com/", "S3 bucket source"),
+        (r"pastebin\.com", "Pastebin source"),
+        (r"transfer\.sh", "Transfer.sh source"),
+        (r"ngrok", "ngrok tunnel source"),
+        (r"localhost|127\.0\.0\.1|0\.0\.0\.0", "Localhost source"),
+        (r"\d+\.\d+\.\d+\.\d+", "IP address source"),
+    ]
+
+    for pkg in info.packages:
+        for url in (pkg.source_url, pkg.index_url):
+            if not url:
+                continue
+
+            # Check against suspicious patterns
+            for pattern, desc in suspicious_patterns:
+                if re.search(pattern, url):
+                    findings.append(Finding(
+                        rule="LA06", severity="high",
+                        message=f"Suspicious source for {pkg.name}: {desc}",
+                        path=info.path, package=pkg.name,
+                        detail=f"URL: {url[:80]}",
+                        fix="Use only trusted package indexes (pypi.org)",
+                    ))
+                    break
+
+    return findings
+
+
+def check_la07_dependency_confusion(info: LockfileInfo, content: str) -> list[Finding]:
+    """LA07: Check for dependency confusion risks (multiple indexes)."""
+    findings: list[Finding] = []
+
+    # requirements.txt: --index-url and --extra-index-url
+    if info.format == "requirements":
+        index_urls = re.findall(r"--(?:extra-)?index-url\s+(\S+)", content)
+        if len(set(index_urls)) > 1:
+            findings.append(Finding(
+                rule="LA07", severity="high",
+                message=f"Multiple package indexes detected ({len(set(index_urls))} unique)",
+                path=info.path,
+                detail="Dependency confusion: attacker can register same package name on public index",
+                fix="Use --index-url for ONE index. For private packages, "
+                    "use a proxy that merges public and private.",
+            ))
+        extra_indexes = re.findall(r"--extra-index-url\s+(\S+)", content)
+        if extra_indexes:
+            findings.append(Finding(
+                rule="LA07", severity="medium",
+                message=f"Using --extra-index-url (dependency confusion risk)",
+                path=info.path,
+                detail=f"Extra indexes: {', '.join(extra_indexes[:3])}",
+                fix="Replace --extra-index-url with a single --index-url pointing to a proxy index",
+            ))
+
+    # poetry.lock / pyproject.toml: multiple sources
+    if info.format == "poetry":
+        sources = set()
+        for pkg in info.packages:
+            if pkg.index_url:
+                sources.add(pkg.index_url)
+        if len(sources) > 1:
+            findings.append(Finding(
+                rule="LA07", severity="medium",
+                message=f"Multiple package sources in poetry.lock ({len(sources)} unique)",
+                path=info.path,
+                detail=f"Sources: {', '.join(list(sources)[:3])}",
+                fix="Consolidate to a single package source to prevent dependency confusion",
+            ))
+
+    return findings
+
+
+def check_la08_stale_lockfile(info: LockfileInfo, project_dir: Path) -> list[Finding]:
+    """LA08: Check if lockfile might be stale vs pyproject.toml/requirements.in."""
+    findings: list[Finding] = []
+
+    # Check pyproject.toml modification time vs lockfile
+    lockfile_path = Path(info.path)
+    pyproject = project_dir / "pyproject.toml"
+    requirements_in = project_dir / "requirements.in"
+
+    source_file = None
+    if pyproject.is_file():
+        source_file = pyproject
+    elif requirements_in.is_file():
+        source_file = requirements_in
+
+    if source_file and lockfile_path.is_file():
+        try:
+            source_mtime = source_file.stat().st_mtime
+            lock_mtime = lockfile_path.stat().st_mtime
+            if source_mtime > lock_mtime:
+                findings.append(Finding(
+                    rule="LA08", severity="medium",
+                    message=f"Lockfile may be stale ({source_file.name} is newer)",
+                    path=info.path,
+                    fix=f"Regenerate lockfile: the source ({source_file.name}) was modified after the lockfile",
+                ))
+        except OSError:
+            pass
+
+    return findings
+
+
+def check_la09_private_package_names(info: LockfileInfo) -> list[Finding]:
+    """LA09: Check for packages with names suggesting internal/private packages."""
+    findings: list[Finding] = []
+
+    internal_patterns = [
+        re.compile(r"^internal[-_]"),
+        re.compile(r"^private[-_]"),
+        re.compile(r"^corp[-_]"),
+        re.compile(r"^company[-_]"),
+        re.compile(r"[-_]internal$"),
+        re.compile(r"[-_]private$"),
+    ]
+
+    for pkg in info.packages:
+        for pattern in internal_patterns:
+            if pattern.search(pkg.name):
+                # Only flag if sourced from public PyPI
+                if not pkg.index_url or "pypi.org" in pkg.index_url:
+                    findings.append(Finding(
+                        rule="LA09", severity="medium",
+                        message=f"Package name suggests internal/private: {pkg.name}",
+                        path=info.path, package=pkg.name,
+                        detail="Internal packages fetched from public PyPI could be dependency confusion targets",
+                        fix="Ensure private packages come from a private index, not public PyPI",
+                    ))
+                break
+
+    return findings
+
+
+def check_la10_git_dependencies(info: LockfileInfo, content: str) -> list[Finding]:
+    """LA10: Check for git-sourced dependencies (mutable, unverified)."""
+    findings: list[Finding] = []
+
+    # requirements.txt: git+https://... or git+ssh://...
+    git_deps = re.findall(r"(git\+(?:https?|ssh)://[^\s#]+)", content)
+    for dep in git_deps:
+        # Check if pinned to a commit hash
+        if re.search(r"@[a-f0-9]{40}", dep):
+            findings.append(Finding(
+                rule="LA10", severity="info",
+                message=f"Git dependency (pinned to commit): {dep[:60]}",
+                path=info.path,
+                fix="Consider publishing to PyPI or a private index instead of using git deps",
+            ))
+        elif re.search(r"@[a-f0-9]{7,39}", dep):
+            findings.append(Finding(
+                rule="LA10", severity="low",
+                message=f"Git dependency (short hash, may be ambiguous): {dep[:60]}",
+                path=info.path,
+                fix="Use full 40-char commit hash for git dependencies",
+            ))
+        else:
+            findings.append(Finding(
+                rule="LA10", severity="high",
+                message=f"Git dependency not pinned to commit: {dep[:60]}",
+                path=info.path,
+                detail="Branch/tag references are mutable — an attacker could force-push malicious code",
+                fix="Pin git dependency to a specific commit hash",
+            ))
+
+    return findings
+
+
+# ── Main Scan Logic ──────────────────────────────────────────────────────────
+
+RULES_DESC: dict[str, str] = {
+    "LA01": "Missing hashes",
+    "LA02": "Mixed/weak hash algorithms",
+    "LA03": "HTTP (non-HTTPS) sources",
+    "LA04": "Unpinned versions",
+    "LA05": "Duplicate packages",
+    "LA06": "Suspicious source URLs",
+    "LA07": "Dependency confusion (multiple indexes)",
+    "LA08": "Stale lockfile",
+    "LA09": "Private package name on public index",
+    "LA10": "Git dependencies",
 }
 
-def _c(color: str, text: str, use_color: bool = True) -> str:
-    if not use_color:
-        return text
-    return f"{COLORS.get(color, '')}{text}{COLORS['reset']}"
 
+def scan_lockfile(filepath: Path, project_dir: Optional[Path] = None,
+                  ignore_rules: set[str] | None = None,
+                  severity_filter: str | None = None) -> ScanResult:
+    """Scan a single lockfile."""
+    content = _safe_read(filepath)
+    if not content:
+        return ScanResult(findings=[Finding(
+            rule="ERR", severity="high",
+            message=f"Could not read lockfile: {filepath}",
+        )])
 
-SEVERITY_ICONS = {Severity.ERROR: "❌", Severity.WARNING: "⚠️ ", Severity.INFO: "ℹ️ "}
-SEVERITY_COLORS = {Severity.ERROR: "red", Severity.WARNING: "yellow", Severity.INFO: "blue"}
+    info = detect_and_parse(filepath)
+    if not info:
+        return ScanResult()
 
+    ignore = ignore_rules or set()
+    findings: list[Finding] = []
+    proj_dir = project_dir or filepath.parent
 
-def format_text(findings: list[Finding], source: str, format_info: str,
-                pkg_count: int, verbose: bool = False, use_color: bool = True) -> str:
-    lines = []
-    grade, score = grade_findings(findings)
-    counts = summarize(findings)
+    if "LA01" not in ignore:
+        findings.extend(check_la01_missing_hashes(info))
+    if "LA02" not in ignore:
+        findings.extend(check_la02_mixed_hash_algorithms(info))
+    if "LA03" not in ignore:
+        findings.extend(check_la03_http_sources(info))
+    if "LA04" not in ignore:
+        findings.extend(check_la04_unpinned_versions(info))
+    if "LA05" not in ignore:
+        findings.extend(check_la05_duplicate_packages(info))
+    if "LA06" not in ignore:
+        findings.extend(check_la06_suspicious_sources(info))
+    if "LA07" not in ignore:
+        findings.extend(check_la07_dependency_confusion(info, content))
+    if "LA08" not in ignore:
+        findings.extend(check_la08_stale_lockfile(info, proj_dir))
+    if "LA09" not in ignore:
+        findings.extend(check_la09_private_package_names(info))
+    if "LA10" not in ignore:
+        findings.extend(check_la10_git_dependencies(info, content))
 
-    lines.append(f"lockaudit v{__version__} — Package Lock File Security Auditor")
-    lines.append("")
-    lines.append(f"Source: {source}")
-    lines.append(f"Format: {format_info}")
-    lines.append(f"Packages: {pkg_count}")
+    # Apply severity filter
+    if severity_filter:
+        threshold = SEVERITY_ORDER.get(severity_filter, 4)
+        findings = [f for f in findings if SEVERITY_ORDER.get(f.severity, 4) <= threshold]
 
-    grade_color = "green" if score >= 90 else "yellow" if score >= 70 else "red"
-    lines.append(f"Grade: {_c(grade_color, f'{grade} ({score}/100)', use_color)}")
-    lines.append("")
-
-    if not findings:
-        lines.append(_c("green", "✓ No security issues detected.", use_color))
-        return "\n".join(lines)
-
+    # Sort and deduplicate
+    findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 4), f.rule))
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[Finding] = []
     for f in findings:
-        icon = SEVERITY_ICONS[f.severity]
-        color = SEVERITY_COLORS[f.severity]
-        sev = f.severity.value.upper()
+        key = (f.rule, f.package, f.message)
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
 
-        lines.append(f"  {icon} [{_c(color, sev, use_color)}] {f.package}")
-        lines.append(f"     {f.message}")
+    score, grade = _calculate_score(unique)
 
-        if verbose:
-            lines.append(f"     {_c('gray', f'Rule: {f.rule}', use_color)}")
+    return ScanResult(
+        findings=unique,
+        score=score,
+        grade=grade,
+        files_scanned=1,
+        packages_scanned=len(info.packages),
+        lockfile_format=info.format,
+    )
+
+
+def scan_project(project_dir: Path, **kwargs) -> ScanResult:
+    """Auto-detect and scan lockfiles in a project."""
+    lockfile_names = [
+        "uv.lock", "poetry.lock", "Pipfile.lock",
+        "requirements.txt", "requirements-lock.txt", "requirements.lock",
+    ]
+    # Also check for pylock*.toml
+    pylock_files = list(project_dir.glob("pylock*.toml"))
+
+    all_findings: list[Finding] = []
+    files_scanned = 0
+    total_packages = 0
+    fmt = ""
+
+    for name in lockfile_names:
+        fpath = project_dir / name
+        if fpath.is_file():
+            result = scan_lockfile(fpath, project_dir=project_dir, **kwargs)
+            all_findings.extend(result.findings)
+            files_scanned += result.files_scanned
+            total_packages += result.packages_scanned
+            if not fmt:
+                fmt = result.lockfile_format
+
+    for fpath in pylock_files:
+        result = scan_lockfile(fpath, project_dir=project_dir, **kwargs)
+        all_findings.extend(result.findings)
+        files_scanned += result.files_scanned
+        total_packages += result.packages_scanned
+        if not fmt:
+            fmt = result.lockfile_format
+
+    if files_scanned == 0:
+        return ScanResult(findings=[Finding(
+            rule="ERR", severity="info",
+            message="No lockfiles found in project directory",
+            path=str(project_dir),
+            fix="Generate a lockfile: pip freeze > requirements.txt, uv lock, poetry lock, etc.",
+        )], files_scanned=0)
+
+    # Deduplicate
+    all_findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 4), f.rule))
+    seen: set[tuple[str, str, str]] = set()
+    unique: list[Finding] = []
+    for f in all_findings:
+        key = (f.rule, f.package, f.message)
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+
+    score, grade = _calculate_score(unique)
+    return ScanResult(
+        findings=unique, score=score, grade=grade,
+        files_scanned=files_scanned, packages_scanned=total_packages,
+        lockfile_format=fmt,
+    )
+
+
+def _calculate_score(findings: list[Finding]) -> tuple[int, str]:
+    penalty = sum(SEVERITY_WEIGHT.get(f.severity, 0) for f in findings)
+    score = max(0, 100 - penalty)
+    if score >= 95:
+        grade = "A+"
+    elif score >= 90:
+        grade = "A"
+    elif score >= 80:
+        grade = "B"
+    elif score >= 70:
+        grade = "C"
+    elif score >= 60:
+        grade = "D"
+    else:
+        grade = "F"
+    return score, grade
+
+
+# ── Formatting ───────────────────────────────────────────────────────────────
+
+SEV_COLORS = {
+    "critical": "\033[91m", "high": "\033[93m", "medium": "\033[33m",
+    "low": "\033[36m", "info": "\033[90m",
+}
+RESET = "\033[0m"
+BOLD = "\033[1m"
+GRADE_COLORS = {
+    "A+": "\033[92m", "A": "\033[92m", "B": "\033[93m",
+    "C": "\033[33m", "D": "\033[91m", "F": "\033[91m",
+}
+
+
+def format_results(result: ScanResult, show_fix: bool = False, use_color: bool = True) -> str:
+    lines: list[str] = []
+    b = BOLD if use_color else ""
+    r = RESET if use_color else ""
+    gc = GRADE_COLORS.get(result.grade, "") if use_color else ""
+
+    fmt_label = f" ({result.lockfile_format})" if result.lockfile_format else ""
+    lines.append(f"\n{b}🔒 lockaudit — Lockfile Security & Integrity{fmt_label}{r}")
+    lines.append(f"{'─' * 55}")
+
+    if not result.findings:
+        lines.append(f"\n  {b}✅ Lockfile integrity verified!{r}")
+    else:
+        for f in result.findings:
+            sc = SEV_COLORS.get(f.severity, "") if use_color else ""
+            sev = f.severity.upper().ljust(8)
+            lines.append(f"  {sc}{sev}{r} [{b}{f.rule}{r}] {f.message}")
             if f.detail:
-                lines.append(f"     {_c('gray', f'Detail: {f.detail}', use_color)}")
-            lines.append(f"     → {_c('green', f.fix, use_color)}")
+                lines.append(f"           {sc}│{r} {f.detail}")
+            if show_fix and f.fix:
+                lines.append(f"           {sc}⚡{r} Fix: {f.fix}")
 
-        lines.append("")
+    lines.append(f"\n{'─' * 55}")
+    lines.append(
+        f"  Score: {gc}{b}{result.score}/100{r}  "
+        f"Grade: {gc}{b}{result.grade}{r}  "
+        f"Findings: {b}{len(result.findings)}{r}  "
+        f"Packages: {result.packages_scanned}  "
+        f"Files: {result.files_scanned}"
+    )
 
-    lines.append("─" * 60)
-    parts = []
-    if counts["error"]:
-        parts.append(_c("red", f'{counts["error"]} error{"s" if counts["error"] != 1 else ""}', use_color))
-    if counts["warning"]:
-        parts.append(_c("yellow", f'{counts["warning"]} warning{"s" if counts["warning"] != 1 else ""}', use_color))
-    if counts["info"]:
-        parts.append(_c("blue", f'{counts["info"]} info', use_color))
-    lines.append(f"Summary: {', '.join(parts)}")
+    sev_counts: dict[str, int] = {}
+    for f in result.findings:
+        sev_counts[f.severity] = sev_counts.get(f.severity, 0) + 1
+    if sev_counts:
+        parts = []
+        for sev in ["critical", "high", "medium", "low", "info"]:
+            if sev in sev_counts:
+                color = SEV_COLORS.get(sev, "") if use_color else ""
+                parts.append(f"{color}{sev_counts[sev]} {sev}{r}")
+        lines.append(f"  Breakdown: {', '.join(parts)}")
 
+    lines.append("")
     return "\n".join(lines)
 
 
-# ── Output: JSON ────────────────────────────────────────────────────────────
-
-def format_json(findings: list[Finding], source: str, format_info: str, pkg_count: int) -> str:
-    grade, score = grade_findings(findings)
-    counts = summarize(findings)
-
-    data = {
+def format_json(result: ScanResult) -> str:
+    return json.dumps({
+        "tool": "lockaudit",
         "version": __version__,
-        "source": source,
-        "format": format_info,
-        "packages": pkg_count,
-        "grade": grade,
-        "score": score,
-        "summary": counts,
+        "score": result.score,
+        "grade": result.grade,
+        "findings_count": len(result.findings),
+        "files_scanned": result.files_scanned,
+        "packages_scanned": result.packages_scanned,
+        "lockfile_format": result.lockfile_format,
         "findings": [
             {
-                "rule": f.rule,
-                "severity": f.severity.value,
-                "package": f.package,
-                "message": f.message,
-                "fix": f.fix,
-                "detail": f.detail,
+                "rule": f.rule, "severity": f.severity,
+                "message": f.message, "path": f.path,
+                "package": f.package, "fix": f.fix, "detail": f.detail,
             }
-            for f in findings
+            for f in result.findings
         ],
-    }
-
-    return json.dumps(data, indent=2)
+    }, indent=2)
 
 
-# ── CLI ─────────────────────────────────────────────────────────────────────
+# ── CLI ──────────────────────────────────────────────────────────────────────
 
-def main():
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         prog="lockaudit",
-        description="Package Lock File Security Auditor — find supply chain risks in your lock files.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""supported lock files:
-  package-lock.json    npm (v1/v2/v3)
-  yarn.lock            Yarn (v1 and berry)
-  poetry.lock          Poetry (Python)
-  Pipfile.lock         Pipenv (Python)
-  Cargo.lock           Cargo (Rust)
-  go.sum               Go modules
-
-examples:
-  lockaudit                            # Auto-detect lock files in current dir
-  lockaudit package-lock.json          # Audit specific file
-  lockaudit --verbose                  # Show fix suggestions
-  lockaudit --json                     # JSON output
-  lockaudit --check B                  # CI mode: exit 1 if grade < B
-  lockaudit --severity warning         # Only warnings and errors
-  lockaudit --ignore LK001,LK009      # Skip rules
-  lockaudit --list-rules               # List all rules
-""",
+        description="Python Lockfile Security & Integrity Auditor — "
+                    "check lockfile structure, hashes, sources, and "
+                    "dependency confusion risks. No network required.",
     )
-    parser.add_argument("file", nargs="?", default=None,
-                        help="Lock file path, or directory to auto-detect (default: current dir)")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                        help="Show fix suggestions and details")
-    parser.add_argument("--json", action="store_true",
-                        help="Output as JSON")
-    parser.add_argument("--check", nargs="?", const="B", default=None, metavar="GRADE",
-                        help="CI mode: exit 1 if grade below GRADE (default: B)")
-    parser.add_argument("--severity", "-s", choices=["error", "warning", "info"],
-                        help="Minimum severity to report")
-    parser.add_argument("--ignore", "-i", type=str, default="",
-                        help="Comma-separated rule IDs to ignore")
-    parser.add_argument("--list-rules", action="store_true",
-                        help="List all rules and exit")
+    parser.add_argument(
+        "path", nargs="?", default=".",
+        help="Lockfile or project directory to scan (default: .)",
+    )
+    parser.add_argument("--check", action="store_true", help="CI mode: exit 1 if score < threshold")
+    parser.add_argument("--threshold", type=int, default=70, help="Min score (default: 70)")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="JSON output")
+    parser.add_argument("--severity", choices=["critical", "high", "medium", "low", "info"])
+    parser.add_argument("--ignore", type=str, help="Comma-separated rules to ignore")
+    parser.add_argument("--fix", action="store_true", help="Show fix suggestions")
+    parser.add_argument("--no-color", action="store_true", help="Disable colors")
+    parser.add_argument("--list-rules", action="store_true", help="List all rules")
     parser.add_argument("--version", action="version", version=f"lockaudit {__version__}")
-    parser.add_argument("--no-color", action="store_true",
-                        help="Disable colored output")
 
     args = parser.parse_args()
 
     if args.list_rules:
-        for r in sorted(RULES.values(), key=lambda r: r.id):
-            sev = r.severity.value.upper()
-            print(f"  {r.id:<8} [{sev:<7}] {r.name}")
-            print(f"           {r.description}")
+        print(f"\n{'Rule':<8} {'Description'}")
+        print(f"{'─' * 8} {'─' * 50}")
+        for rule_id, desc in RULES_DESC.items():
+            print(f"{rule_id:<8} {desc}")
         print()
-        sys.exit(0)
+        return 0
 
-    # Resolve target
-    target = Path(args.file) if args.file else Path(".")
+    target = Path(args.path)
+    ignore = set(args.ignore.split(",")) if args.ignore else None
+    use_color = not args.no_color and not args.json_output and sys.stdout.isatty()
 
-    if target.is_dir():
-        lockfiles = detect_lockfiles(target)
-        if not lockfiles:
-            print(f"No lock files found in {target}", file=sys.stderr)
-            sys.exit(2)
-    elif target.is_file():
-        if target.name not in PARSERS:
-            # Try to guess parser from filename patterns
-            name_lower = target.name.lower()
-            guessed = None
-            if "package-lock" in name_lower or name_lower.endswith(".json") and "lock" in name_lower:
-                guessed = "package-lock.json"
-            elif "yarn" in name_lower and "lock" in name_lower:
-                guessed = "yarn.lock"
-            elif "poetry" in name_lower and "lock" in name_lower:
-                guessed = "poetry.lock"
-            elif "pipfile" in name_lower and "lock" in name_lower:
-                guessed = "Pipfile.lock"
-            elif "cargo" in name_lower and "lock" in name_lower:
-                guessed = "Cargo.lock"
-            elif name_lower == "go.sum":
-                guessed = "go.sum"
-
-            if not guessed:
-                # Try to auto-detect from content
-                try:
-                    content = target.read_text(encoding="utf-8", errors="replace")[:500]
-                    if '"lockfileVersion"' in content:
-                        guessed = "package-lock.json"
-                    elif content.strip().startswith("[[package]]"):
-                        if "checksum" in content or "source = " in content:
-                            guessed = "Cargo.lock"
-                        else:
-                            guessed = "poetry.lock"
-                    elif '"_meta"' in content and '"Pipfile.lock"' in content or '"default"' in content:
-                        guessed = "Pipfile.lock"
-                except Exception:
-                    pass
-
-            if not guessed:
-                print(f"Unsupported lock file: {target.name}", file=sys.stderr)
-                print(f"Supported: {', '.join(PARSERS.keys())}", file=sys.stderr)
-                sys.exit(2)
-
-            # Temporarily rename parser key for this file
-            PARSERS[target.name] = PARSERS[guessed]
-        lockfiles = [target]
+    if target.is_file():
+        result = scan_lockfile(target, ignore_rules=ignore, severity_filter=args.severity)
+    elif target.is_dir():
+        result = scan_project(target, ignore_rules=ignore, severity_filter=args.severity)
     else:
         print(f"Error: {target} not found", file=sys.stderr)
-        sys.exit(2)
+        return 1
 
-    ignore_rules = set(args.ignore.split(",")) if args.ignore else set()
-    severity_filter = {"error": Severity.ERROR, "warning": Severity.WARNING, "info": Severity.INFO}.get(args.severity)
-    use_color = not args.no_color and sys.stdout.isatty() and not args.json
+    if args.json_output:
+        print(format_json(result))
+    else:
+        print(format_results(result, show_fix=args.fix, use_color=use_color))
 
-    # Process each lock file
-    all_findings: list[Finding] = []
-    overall_exit = 0
-
-    for lockfile in lockfiles:
-        try:
-            packages, format_info = parse_lockfile(lockfile)
-        except Exception as e:
-            print(f"Error parsing {lockfile}: {e}", file=sys.stderr)
-            continue
-
-        findings = scan_lockfile(packages, format_info, ignore_rules, severity_filter)
-        all_findings.extend(findings)
-
-        source = str(lockfile)
-
-        if args.json:
-            print(format_json(findings, source, format_info, len(packages)))
-        else:
-            if len(lockfiles) > 1:
-                print(f"\n{'═' * 60}")
-            print(format_text(findings, source, format_info, len(packages),
-                              verbose=args.verbose, use_color=use_color))
-
-    # CI mode
-    if args.check is not None:
-        grade, _ = grade_findings(all_findings)
-        threshold = args.check.upper()
-        grade_order = ["F", "D", "C", "B", "A", "A+"]
-        if threshold not in grade_order:
-            print(f"Error: invalid grade threshold '{threshold}'", file=sys.stderr)
-            sys.exit(2)
-        if grade_order.index(grade) < grade_order.index(threshold):
-            sys.exit(1)
-        sys.exit(0)
+    if args.check and result.score < args.threshold:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

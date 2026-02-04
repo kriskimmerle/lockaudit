@@ -1,118 +1,110 @@
 # lockaudit
 
-Package Lock File Security Auditor — find supply chain risks hiding in your lock files.
+**Python Lockfile Security & Integrity Auditor** — statically check lockfile structure, hashes, sources, and dependency confusion risks. No network required.
 
-Lock files are the ground truth for what gets installed. They're also a blind spot: malicious registries, install scripts, typosquatting, HTTP URLs, and missing integrity hashes all hide in plain sight. lockaudit checks them all, across multiple ecosystems, with no dependencies.
+pip-audit and uv-secure query vulnerability databases. **lockaudit checks the lockfile itself** — missing hashes, HTTP sources, duplicate entries, dependency confusion, suspicious URLs, and more.
 
-## Supported Lock Files
+Zero dependencies. Python 3.9+. Works offline.
 
-| File | Ecosystem | Versions |
-|------|-----------|----------|
-| `package-lock.json` | npm | v1, v2, v3 |
-| `yarn.lock` | Yarn | v1, berry |
-| `poetry.lock` | Poetry (Python) | v2 |
-| `Pipfile.lock` | Pipenv (Python) | — |
-| `Cargo.lock` | Cargo (Rust) | — |
-| `go.sum` | Go modules | — |
+## Supported Formats
 
-## Features
+- **requirements.txt** (with hashes/pinning)
+- **uv.lock** (Astral)
+- **poetry.lock** (Poetry)
+- **Pipfile.lock** (Pipenv)
+- **pylock.toml** (PEP 751)
 
-- **14 security rules**: install scripts, non-standard registries, git/URL deps, integrity hashes, HTTP URLs, typosquatting, suspicious names, and more
-- **Cross-ecosystem**: one tool for npm, Yarn, Python, Rust, and Go
-- **Typosquatting detection**: Damerau-Levenshtein distance against 150+ popular packages per ecosystem
-- **A-F grading** with 100-point scoring
-- **CI mode**: `--check B` exits 1 if grade drops below threshold
-- **JSON output** for automation
-- **Auto-detection**: run in a directory and it finds all lock files
-- **Zero dependencies**: Python 3.9+ stdlib only, single file
-
-## Installation
+## Quick Start
 
 ```bash
-curl -O https://raw.githubusercontent.com/kriskimmerle/lockaudit/main/lockaudit.py
-chmod +x lockaudit.py
-```
+# Auto-detect lockfiles in current project
+python lockaudit.py
 
-## Usage
+# Scan specific lockfile
+python lockaudit.py uv.lock
+python lockaudit.py requirements.txt
 
-```bash
-# Auto-detect lock files in current directory
-python3 lockaudit.py
+# CI mode (exit 1 if issues found)
+python lockaudit.py --check
 
-# Audit a specific lock file
-python3 lockaudit.py package-lock.json
-
-# Show fix suggestions
-python3 lockaudit.py --verbose
+# Show fixes
+python lockaudit.py --fix
 
 # JSON output
-python3 lockaudit.py --json
-
-# CI mode: fail if grade below B
-python3 lockaudit.py --check B
-
-# Only errors and warnings
-python3 lockaudit.py --severity warning
-
-# Skip specific rules
-python3 lockaudit.py --ignore LK001,LK009
-
-# List all rules
-python3 lockaudit.py --list-rules
+python lockaudit.py --json
 ```
 
 ## What It Checks
 
-| Rule | Severity | What |
-|------|----------|------|
-| LK001 | WARNING | Install scripts (hasInstallScript) — runs arbitrary code on install |
-| LK002 | ERROR | Non-standard registry — package from unknown source |
-| LK003 | WARNING | Git dependency — not from a registry |
-| LK004 | WARNING | URL/tarball dependency — direct download |
-| LK005 | WARNING | Weak integrity hash (SHA-1 instead of SHA-512) |
-| LK006 | ERROR | Missing integrity hash — can't verify authenticity |
-| LK007 | ERROR | HTTP resolved URL — vulnerable to MITM |
-| LK008 | WARNING | Typosquatting candidate — name similar to popular package |
-| LK009 | INFO | Duplicate versions — same package at multiple versions |
-| LK010 | WARNING | File protocol dependency — local filesystem |
-| LK011 | ERROR | Known suspicious pattern — matches malicious naming |
-| LK012 | INFO | Deprecated lockfile version — missing security metadata |
-| LK013 | INFO | Empty/trivial lock file |
-| LK014 | ERROR | Scoped package from non-standard registry |
+| Rule | Category | What It Detects |
+|------|----------|-----------------|
+| LA01 | Missing hashes | Packages without hash verification (full or partial) |
+| LA02 | Hash algorithms | Mixed algorithms, weak (MD5/SHA1) hashes |
+| LA03 | HTTP sources | Non-HTTPS package sources (MITM risk) |
+| LA04 | Unpinned versions | Dependencies without exact version pins |
+| LA05 | Duplicates | Same package listed with different versions |
+| LA06 | Suspicious URLs | S3 buckets, pastebin, ngrok, IP addresses, localhost |
+| LA07 | Dep confusion | Multiple indexes, --extra-index-url (confusion attack vector) |
+| LA08 | Stale lockfile | Lockfile older than pyproject.toml/requirements.in |
+| LA09 | Private names | Internal-looking package names on public PyPI |
+| LA10 | Git dependencies | Unpinned git refs, mutable branches/tags |
 
 ## Example Output
 
 ```
-lockaudit v1.0.0 — Package Lock File Security Auditor
+🔒 lockaudit — Lockfile Security & Integrity (requirements)
+───────────────────────────────────────────────────────
+  HIGH     [LA01] Package missing hash: flask==3.0.0
+  HIGH     [LA04] Unpinned package: celery
+  HIGH     [LA10] Git dependency not pinned to commit: git+https://...@main
+           │ Branch/tag references are mutable — an attacker could force-push
+  MEDIUM   [LA07] Using --extra-index-url (dependency confusion risk)
+  MEDIUM   [LA09] Package name suggests internal/private: corp-logging
 
-Source: package-lock.json
-Format: npm package-lock.json v3
-Packages: 847
-Grade: C (72/100)
-
-  ❌ [ERROR] evil-logger@1.0.0
-     Package name matches known suspicious pattern
-
-  ⚠️  [WARNING] chak@1.2.0
-     Name similar to popular package 'chalk' (distance: 1)
-
-  ⚠️  [WARNING] node-gyp@9.4.0
-     Package has install scripts (hasInstallScript: true)
-
-────────────────────────────────────────────────────────────
-Summary: 1 error, 2 warnings
+───────────────────────────────────────────────────────
+  Score: 50/100  Grade: F  Findings: 5  Packages: 12  Files: 1
+  Breakdown: 3 high, 2 medium
 ```
+
+## How It Differs From pip-audit / uv-secure
+
+| Feature | lockaudit | pip-audit | uv-secure |
+|---------|-----------|-----------|-----------|
+| Network required | ❌ No | ✅ Yes | ✅ Yes |
+| Checks known CVEs | ❌ | ✅ | ✅ |
+| Hash integrity | ✅ | ❌ | ❌ |
+| Dependency confusion | ✅ | ❌ | ❌ |
+| Source URL audit | ✅ | ❌ | ❌ |
+| Duplicate detection | ✅ | ❌ | ❌ |
+| Stale lockfile | ✅ | ❌ | ❌ |
+| Git dep pinning | ✅ | ❌ | ❌ |
+| uv.lock support | ✅ | ❌ | ✅ |
+| pylock.toml (PEP 751) | ✅ | ❌ | ❌ |
+| Zero dependencies | ✅ | ❌ | ❌ |
+
+**Use lockaudit alongside pip-audit/uv-secure** — they're complementary. lockaudit checks structure; they check for known vulnerabilities.
 
 ## CI Integration
 
 ```yaml
-- name: Audit lock files
-  run: python3 lockaudit.py --check B
+# GitHub Actions
+- name: Lockfile integrity check
+  run: python lockaudit.py --check --threshold 80
 ```
 
-## Why This Exists
+## Options
 
-[lockfile-lint](https://github.com/lirantal/lockfile-lint) (Node.js) exists for npm/yarn only. Nothing covers Python, Rust, and Go lock files. Nothing does cross-ecosystem typosquatting detection. And requiring Node.js to audit a Python lock file is ironic.
+```
+PATH               Lockfile or project directory (default: .)
+--check            CI mode: exit 1 if score below threshold
+--threshold N      Minimum score (default: 70)
+--json             JSON output
+--severity LEVEL   Filter: critical, high, medium, low, info
+--ignore LA01,LA07 Skip specific rules
+--fix              Show fix suggestions
+--no-color         Disable colors
+--list-rules       Show all rules
+```
 
 ## License
 
